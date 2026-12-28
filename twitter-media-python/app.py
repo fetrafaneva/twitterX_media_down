@@ -8,6 +8,7 @@ import time
 import json
 import threading
 import logging
+import uuid
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
@@ -16,10 +17,10 @@ app = Flask(__name__)
 CORS(app, expose_headers=["X-Download-Warning"])
 
 DOWNLOAD_DIR = Path.home() / "Downloads" / "twitter_media"
-PROGRESS: dict = {}
+PROGRESS: dict = {}  # job_id → progression
 PROGRESS_LOCK = threading.Lock()
-ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}  # username → processus en cours
-CANCELLED: set[str] = set()  # usernames dont le téléchargement a été annulé
+ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}  # job_id → processus en cours
+CANCELLED: set[str] = set()  # job_id annulés
 COOKIES_PATH = "C:/Users/ASUS/Desktop/twitterX_media_down/cookies.txt"
 DOWNLOAD_TIMEOUT = 300  # secondes
 
@@ -35,10 +36,10 @@ MEDIA_FILTERS: dict[str, str | None] = {
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
-def set_progress(username: str, status: str, message: str, count: int | None = None):
+def set_progress(job_id: str, status: str, message: str, count: int | None = None):
     with PROGRESS_LOCK:
-        prev = PROGRESS.get(username, {})
-        PROGRESS[username] = {
+        prev = PROGRESS.get(job_id, {})
+        PROGRESS[job_id] = {
             "status":  status,
             "message": message,
             "count":   count if count is not None else prev.get("count", 0),
@@ -54,16 +55,17 @@ def media_files(user_dir: Path) -> list[Path]:
     return [f for f in user_dir.rglob("*") if f.is_file() and f.suffix != ".part"]
 
 
-def cleanup_progress(username: str, delay: int = 30):
+def cleanup_progress(job_id: str, delay: int = 30):
     """Supprime l'entrée PROGRESS après un délai pour éviter les fuites mémoire."""
     def _clean():
         time.sleep(delay)
         with PROGRESS_LOCK:
-            PROGRESS.pop(username, None)
+            PROGRESS.pop(job_id, None)
+        CANCELLED.discard(job_id)
     threading.Thread(target=_clean, daemon=True).start()
 
 
-def count_files(username: str, user_dir: Path):
+def count_files(job_id: str, user_dir: Path):
     """Thread qui compte les fichiers et calcule la vitesse pendant le téléchargement."""
     start      = time.time()
     prev_count = 0
@@ -71,7 +73,7 @@ def count_files(username: str, user_dir: Path):
 
     while True:
         with PROGRESS_LOCK:
-            status = PROGRESS.get(username, {}).get("status")
+            status = PROGRESS.get(job_id, {}).get("status")
         if status != "downloading":
             break
 
@@ -82,10 +84,10 @@ def count_files(username: str, user_dir: Path):
             speed = round((count - prev_count) / dt, 1) if dt > 0 else 0
 
             with PROGRESS_LOCK:
-                if username in PROGRESS:
-                    PROGRESS[username]["count"]   = count
-                    PROGRESS[username]["speed"]   = speed
-                    PROGRESS[username]["elapsed"] = int(now - start)
+                if job_id in PROGRESS:
+                    PROGRESS[job_id]["count"]   = count
+                    PROGRESS[job_id]["speed"]   = speed
+                    PROGRESS[job_id]["elapsed"] = int(now - start)
 
             prev_count = count
             prev_time  = now
@@ -95,8 +97,8 @@ def count_files(username: str, user_dir: Path):
 
 # ── SSE Progress ───────────────────────────────────────────────────────────────
 
-@app.route("/progress/<username>")
-def progress(username: str):
+@app.route("/progress/<job_id>")
+def progress(job_id: str):
     def event_stream():
         timeout = 400
         elapsed = 0
@@ -104,7 +106,7 @@ def progress(username: str):
         # Attendre que PROGRESS soit initialisé (max 5s)
         for _ in range(10):
             with PROGRESS_LOCK:
-                if username in PROGRESS:
+                if job_id in PROGRESS:
                     break
             time.sleep(0.5)
         else:
@@ -114,7 +116,7 @@ def progress(username: str):
         last = None
         while elapsed < timeout:
             with PROGRESS_LOCK:
-                current = PROGRESS.get(username)
+                current = PROGRESS.get(job_id)
 
             if current != last and current is not None:
                 yield f"data: {json.dumps(current)}\n\n"
@@ -133,21 +135,21 @@ def progress(username: str):
 
 # ── Cancel ────────────────────────────────────────────────────────────────────
 
-@app.route("/cancel/<username>", methods=["POST"])
-def cancel_download(username: str):
-    CANCELLED.add(username)
-    proc = ACTIVE_PROCESSES.get(username)
+@app.route("/cancel/<job_id>", methods=["POST"])
+def cancel_download(job_id: str):
+    CANCELLED.add(job_id)
+    proc = ACTIVE_PROCESSES.get(job_id)
     if proc and proc.poll() is None:  # processus encore actif
         proc.terminate()
         try:
             proc.wait(timeout=5)
         except subprocess.TimeoutExpired:
             proc.kill()
-        logger.info(f"Processus annulé pour {username}")
+        logger.info(f"Processus annulé pour {job_id}")
 
-    set_progress(username, "error", "Téléchargement annulé")
-    cleanup_progress(username)
-    ACTIVE_PROCESSES.pop(username, None)
+    set_progress(job_id, "error", "Téléchargement annulé")
+    cleanup_progress(job_id)
+    ACTIVE_PROCESSES.pop(job_id, None)
     return jsonify({"ok": True})
 
 
@@ -167,6 +169,12 @@ def download_media():
 
     if not username.replace("_", "").isalnum() or len(username) > 50:
         return jsonify({"error": "username invalide"}), 400
+
+    # Un identifiant par téléchargement, même si le compte est relancé aussitôt
+    try:
+        job_id = str(uuid.UUID(data.get("jobId") or str(uuid.uuid4())))
+    except (ValueError, AttributeError, TypeError):
+        return jsonify({"error": "jobId invalide"}), 400
 
     if media_type not in MEDIA_FILTERS:
         return jsonify({"error": "Type de média invalide"}), 400
@@ -188,8 +196,7 @@ def download_media():
         except OSError as e:
             logger.warning(f"Impossible de supprimer l'ancien ZIP : {e}")
 
-    CANCELLED.discard(username)
-    set_progress(username, "starting", "Initialisation…")
+    set_progress(job_id, "starting", "Initialisation…")
     files_before = len(media_files(user_dir))
     warning = None  # "partial" | "rate-limit" | "timeout"
 
@@ -206,11 +213,11 @@ def download_media():
     cmd.append(f"https://x.com/{username}")
 
     try:
-        set_progress(username, "downloading", "Téléchargement des médias…")
+        set_progress(job_id, "downloading", "Téléchargement des médias…")
 
         threading.Thread(
             target=count_files,
-            args=(username, user_dir),
+            args=(job_id, user_dir),
             daemon=True
         ).start()
 
@@ -221,7 +228,9 @@ def download_media():
             stderr=subprocess.PIPE,
             text=True,
         )
-        ACTIVE_PROCESSES[username] = proc
+        ACTIVE_PROCESSES[job_id] = proc
+        if job_id in CANCELLED:  # annulé avant le lancement du processus
+            proc.terminate()
 
         try:
             _, stderr_output = proc.communicate(timeout=DOWNLOAD_TIMEOUT)
@@ -230,13 +239,12 @@ def download_media():
             _, stderr_output = proc.communicate()
             warning = "timeout"
 
-        ACTIVE_PROCESSES.pop(username, None)
+        ACTIVE_PROCESSES.pop(job_id, None)
 
         # Sous Windows, terminate() renvoie 1 : le code retour ne suffit pas
-        if username in CANCELLED:
-            CANCELLED.discard(username)
-            set_progress(username, "error", "Téléchargement annulé")
-            cleanup_progress(username)
+        if job_id in CANCELLED:
+            set_progress(job_id, "error", "Téléchargement annulé")
+            cleanup_progress(job_id)
             return jsonify({"error": "Annulé"}), 499
 
         stderr = stderr_output or ""
@@ -245,8 +253,8 @@ def download_media():
         if warning == "timeout":
             if not files:
                 msg = f"Timeout après {DOWNLOAD_TIMEOUT}s"
-                set_progress(username, "error", msg)
-                cleanup_progress(username)
+                set_progress(job_id, "error", msg)
+                cleanup_progress(job_id)
                 return jsonify({"error": msg}), 504
 
         elif proc.returncode != 0:
@@ -268,25 +276,25 @@ def download_media():
             # On garde ce qui a été récupéré, sauf si une erreur bloquante
             # n'a laissé que les fichiers d'un téléchargement précédent
             if not files or (fatal and len(files) <= files_before):
-                set_progress(username, "error", msg)
-                cleanup_progress(username)
+                set_progress(job_id, "error", msg)
+                cleanup_progress(job_id)
                 return jsonify({"error": msg}), 500
 
             warning = "rate-limit" if "RateLimitError" in stderr else "partial"
 
         if not files:
-            set_progress(username, "error", "Aucun média trouvé")
-            cleanup_progress(username)
+            set_progress(job_id, "error", "Aucun média trouvé")
+            cleanup_progress(job_id)
             return jsonify({"error": "Aucun média trouvé pour cet utilisateur"}), 404
 
-        set_progress(username, "zipping", "Création du ZIP…")
+        set_progress(job_id, "zipping", "Création du ZIP…")
 
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
             for file in files:
                 zipf.write(file, file.relative_to(user_dir))
 
-        set_progress(username, "done", "Téléchargement terminé")
-        cleanup_progress(username)
+        set_progress(job_id, "done", "Téléchargement terminé")
+        cleanup_progress(job_id)
 
         response = send_file(
             zip_path,
@@ -300,14 +308,14 @@ def download_media():
 
     except zipfile.BadZipFile as e:
         logger.error(f"Erreur ZIP : {e}")
-        set_progress(username, "error", "Erreur lors de la création du ZIP")
-        cleanup_progress(username)
+        set_progress(job_id, "error", "Erreur lors de la création du ZIP")
+        cleanup_progress(job_id)
         return jsonify({"error": "Erreur ZIP"}), 500
 
     except Exception as e:
         logger.exception(f"Erreur inattendue pour {username}")
-        set_progress(username, "error", "Erreur interne du serveur")
-        cleanup_progress(username)
+        set_progress(job_id, "error", "Erreur interne du serveur")
+        cleanup_progress(job_id)
         return jsonify({"error": "Erreur interne"}), 500
 
 

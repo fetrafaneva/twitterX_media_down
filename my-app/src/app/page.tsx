@@ -55,6 +55,7 @@ function sendNotification(fileCount: number, username: string) {
 export default function Home() {
   const [username, setUsername] = useState("");
   const [loading, setLoading] = useState(false);
+  const [jobId, setJobId] = useState("");
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("");
   const [progress, setProgress] = useState(0);
@@ -101,10 +102,10 @@ export default function Home() {
   }, [loading]);
 
   useEffect(() => {
-    if (!loading || !username) return;
+    if (!loading || !jobId) return;
 
     const clean = username.replace("@", "").trim().toLowerCase();
-    const source = new EventSource(`http://127.0.0.1:5000/progress/${clean}`);
+    const source = new EventSource(`http://127.0.0.1:5000/progress/${jobId}`);
 
     source.onmessage = (e) => {
       try {
@@ -149,13 +150,12 @@ export default function Home() {
     };
 
     return () => source.close();
-  }, [loading, username]);
+  }, [loading, jobId]);
 
   const handleCancel = async () => {
     abortControllerRef.current?.abort();
-    const clean = username.replace("@", "").trim().toLowerCase();
     try {
-      await fetch(`http://127.0.0.1:5000/cancel/${clean}`, { method: "POST" });
+      await fetch(`http://127.0.0.1:5000/cancel/${jobId}`, { method: "POST" });
     } catch {
       /* Flask injoignable, on ignore */
     }
@@ -177,6 +177,8 @@ export default function Home() {
     setStatus("starting");
     prevCountRef.current = 0;
     prevTimeRef.current = 0;
+    const newJobId = crypto.randomUUID();
+    setJobId(newJobId);
     setLoading(true);
 
     abortControllerRef.current = new AbortController();
@@ -185,7 +187,7 @@ export default function Home() {
       const res = await fetch("http://127.0.0.1:5000/media", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, mediaType }),
+        body: JSON.stringify({ username, mediaType, jobId: newJobId }),
         signal: abortControllerRef.current.signal,
       });
 
