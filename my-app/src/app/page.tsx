@@ -27,6 +27,14 @@ const MEDIA_OPTIONS: { value: MediaType; label: string; icon: string }[] = [
   { value: "gifs", label: "GIFs", icon: "🎞" },
 ];
 
+const WARNINGS: Record<string, string> = {
+  partial: "Certains médias n'ont pas pu être récupérés. Le ZIP contient les autres.",
+  "rate-limit":
+    "Limite de requêtes atteinte : le ZIP est incomplet. Réessayez plus tard pour la suite.",
+  timeout:
+    "Temps maximum atteint : le ZIP est incomplet. Relancez pour récupérer la suite.",
+};
+
 function formatDuration(seconds: number) {
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
@@ -47,6 +55,7 @@ function sendNotification(fileCount: number, username: string) {
 export default function Home() {
   const [username, setUsername] = useState("");
   const [loading, setLoading] = useState(false);
+  const [jobId, setJobId] = useState("");
   const [status, setStatus] = useState<Status>("idle");
   const [message, setMessage] = useState("");
   const [progress, setProgress] = useState(0);
@@ -54,6 +63,7 @@ export default function Home() {
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
   const [mediaType, setMediaType] = useState<MediaType>("all");
   const [theme, setTheme] = useState<Theme>("light");
   const [notifAsked, setNotifAsked] = useState(false);
@@ -92,10 +102,9 @@ export default function Home() {
   }, [loading]);
 
   useEffect(() => {
-    if (!loading || !username) return;
+    if (!loading || !jobId) return;
 
-    const clean = username.replace("@", "").trim().toLowerCase();
-    const source = new EventSource(`http://127.0.0.1:5000/progress/${clean}`);
+    const source = new EventSource(`http://127.0.0.1:5000/progress/${jobId}`);
 
     source.onmessage = (e) => {
       try {
@@ -119,10 +128,8 @@ export default function Home() {
           setFileCount(data.count);
         }
 
-        if (data.status === "done") {
-          sendNotification(data.count ?? fileCount, clean);
-          source.close();
-        }
+        // L'état final et la notification sont gérés à la réception du ZIP
+        if (data.status === "done") source.close();
         if (data.status === "error") {
           setError(data.message ?? "Erreur inconnue");
           source.close();
@@ -140,13 +147,12 @@ export default function Home() {
     };
 
     return () => source.close();
-  }, [loading, username]);
+  }, [loading, jobId]);
 
   const handleCancel = async () => {
     abortControllerRef.current?.abort();
-    const clean = username.replace("@", "").trim().toLowerCase();
     try {
-      await fetch(`http://127.0.0.1:5000/cancel/${clean}`, { method: "POST" });
+      await fetch(`http://127.0.0.1:5000/cancel/${jobId}`, { method: "POST" });
     } catch {
       /* Flask injoignable, on ignore */
     }
@@ -159,6 +165,7 @@ export default function Home() {
 
   const handleDownload = async () => {
     setError("");
+    setWarning("");
     setMessage("");
     setProgress(5);
     setFileCount(0);
@@ -167,6 +174,8 @@ export default function Home() {
     setStatus("starting");
     prevCountRef.current = 0;
     prevTimeRef.current = 0;
+    const newJobId = crypto.randomUUID();
+    setJobId(newJobId);
     setLoading(true);
 
     abortControllerRef.current = new AbortController();
@@ -175,7 +184,7 @@ export default function Home() {
       const res = await fetch("http://127.0.0.1:5000/media", {
         method: "POST",
         headers: { "Content-Type": "application/json" },
-        body: JSON.stringify({ username, mediaType }),
+        body: JSON.stringify({ username, mediaType, jobId: newJobId }),
         signal: abortControllerRef.current.signal,
       });
 
@@ -196,6 +205,15 @@ export default function Home() {
       a.download = `${username.replace("@", "")}-${mediaType}-media.zip`;
       a.click();
       window.URL.revokeObjectURL(url);
+
+      // Le ZIP peut arriver avant le dernier message SSE : on conclut ici
+      const count = Number(res.headers.get("X-File-Count") ?? 0);
+      setFileCount(count);
+      setProgress(100);
+      setStatus("done");
+      sendNotification(count, username.replace("@", "").trim());
+
+      setWarning(WARNINGS[res.headers.get("X-Download-Warning") ?? ""] ?? "");
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") return; // annulé volontairement
       const msg = err instanceof Error ? err.message : "Erreur réseau inconnue";
@@ -486,6 +504,19 @@ export default function Home() {
                 </p>
               </div>
             </div>
+          )}
+
+          {/* ── Warning ───────────────────────────────────────────── */}
+          {warning && !loading && (
+            <p
+              className={`mt-4 rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                dark
+                  ? "bg-amber-950/50 border border-amber-900/40 text-amber-400"
+                  : "bg-amber-50 border border-amber-100 text-amber-700"
+              }`}
+            >
+              {warning}
+            </p>
           )}
 
           {/* ── Error ─────────────────────────────────────────────── */}
