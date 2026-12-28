@@ -104,7 +104,6 @@ export default function Home() {
   useEffect(() => {
     if (!loading || !jobId) return;
 
-    const clean = username.replace("@", "").trim().toLowerCase();
     const source = new EventSource(`http://127.0.0.1:5000/progress/${jobId}`);
 
     source.onmessage = (e) => {
@@ -129,10 +128,8 @@ export default function Home() {
           setFileCount(data.count);
         }
 
-        if (data.status === "done") {
-          sendNotification(data.count ?? fileCount, clean);
-          source.close();
-        }
+        // L'état final et la notification sont gérés à la réception du ZIP
+        if (data.status === "done") source.close();
         if (data.status === "error") {
           setError(data.message ?? "Erreur inconnue");
           source.close();
@@ -208,6 +205,13 @@ export default function Home() {
       a.download = `${username.replace("@", "")}-${mediaType}-media.zip`;
       a.click();
       window.URL.revokeObjectURL(url);
+
+      // Le ZIP peut arriver avant le dernier message SSE : on conclut ici
+      const count = Number(res.headers.get("X-File-Count") ?? 0);
+      setFileCount(count);
+      setProgress(100);
+      setStatus("done");
+      sendNotification(count, username.replace("@", "").trim());
 
       setWarning(WARNINGS[res.headers.get("X-Download-Warning") ?? ""] ?? "");
     } catch (err: unknown) {

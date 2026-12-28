@@ -14,7 +14,7 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-CORS(app, expose_headers=["X-Download-Warning"])
+CORS(app, expose_headers=["X-Download-Warning", "X-File-Count"])
 
 DOWNLOAD_DIR = Path.home() / "Downloads" / "twitter_media"
 PROGRESS: dict = {}  # job_id → progression
@@ -302,6 +302,7 @@ def download_media():
             download_name=f"{username}-{media_type}-media.zip",
             mimetype="application/zip"
         )
+        response.headers["X-File-Count"] = str(len(files))
         if warning:
             response.headers["X-Download-Warning"] = warning
         return response
