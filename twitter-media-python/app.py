@@ -8,13 +8,19 @@ import time
 import json
 import threading
 import logging
+import os
 import uuid
 
 logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-CORS(app, expose_headers=["X-Download-Warning", "X-File-Count"])
+CORS(
+    app,
+    # Seul le front local peut appeler l'API (elle utilise les cookies X)
+    origins=["http://localhost:3000", "http://127.0.0.1:3000"],
+    expose_headers=["X-Download-Warning", "X-File-Count"],
+)
 
 DOWNLOAD_DIR = Path.home() / "Downloads" / "twitter_media"
 PROGRESS: dict = {}  # job_id → progression
@@ -321,4 +327,4 @@ def download_media():
 
 
 if __name__ == "__main__":
-    app.run(debug=True)
+    app.run(debug=os.environ.get("FLASK_DEBUG") == "1")
