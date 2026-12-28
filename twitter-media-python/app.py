@@ -22,6 +22,14 @@ ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}  # username → processus en 
 COOKIES_PATH = "C:/Users/ASUS/Desktop/twitterX_media_down/cookies.txt"
 DOWNLOAD_TIMEOUT = 300  # secondes
 
+# Filtre gallery-dl selon le type de média
+MEDIA_FILTERS: dict[str, str | None] = {
+    "images": 'extension in ("jpg", "jpeg", "png", "webp")',
+    "videos": 'extension in ("mp4", "mov", "avi", "mkv")',
+    "gifs":   'extension in ("gif",)',
+    "all":    None,
+}
+
 
 # ── Helpers ────────────────────────────────────────────────────────────────────
 
@@ -150,12 +158,17 @@ def download_media():
     if not username.replace("_", "").isalnum() or len(username) > 50:
         return jsonify({"error": "username invalide"}), 400
 
+    if media_type not in MEDIA_FILTERS:
+        return jsonify({"error": "Type de média invalide"}), 400
+
     if not Path(COOKIES_PATH).exists():
         return jsonify({"error": "Fichier cookies introuvable"}), 500
 
-    DOWNLOAD_DIR.mkdir(parents=True, exist_ok=True)
+    # Un dossier par type de média : le ZIP ne contient que ce qui a été demandé
+    target_dir = DOWNLOAD_DIR if media_type == "all" else DOWNLOAD_DIR / media_type
+    target_dir.mkdir(parents=True, exist_ok=True)
 
-    user_dir = DOWNLOAD_DIR / "twitter" / username
+    user_dir = target_dir / "twitter" / username
     zip_path = DOWNLOAD_DIR / f"{username}-{media_type}-media.zip"
 
     # Supprimer un ancien ZIP pour éviter de servir un fichier périmé
@@ -167,21 +180,13 @@ def download_media():
 
     set_progress(username, "starting", "Initialisation…")
 
-    # ── Filtre gallery-dl selon le type de média ───────────────────
-    FILTERS: dict[str, str | None] = {
-        "images": 'extension in ("jpg", "jpeg", "png", "webp")',
-        "videos": 'extension in ("mp4", "mov", "avi", "mkv")',
-        "gifs":   'extension in ("gif",)',
-        "all":    None,
-    }
-
     cmd = [
         sys.executable, "-m", "gallery_dl",
         "--cookies", COOKIES_PATH,
-        "-d", str(DOWNLOAD_DIR),
+        "-d", str(target_dir),
     ]
 
-    filter_expr = FILTERS.get(media_type)
+    filter_expr = MEDIA_FILTERS[media_type]
     if filter_expr:
         cmd += ["--filter", filter_expr]
 
