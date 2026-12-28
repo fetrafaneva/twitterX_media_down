@@ -13,12 +13,13 @@ logging.basicConfig(level=logging.INFO)
 logger = logging.getLogger(__name__)
 
 app = Flask(__name__)
-CORS(app)
+CORS(app, expose_headers=["X-Download-Warning"])
 
 DOWNLOAD_DIR = Path.home() / "Downloads" / "twitter_media"
 PROGRESS: dict = {}
 PROGRESS_LOCK = threading.Lock()
 ACTIVE_PROCESSES: dict[str, subprocess.Popen] = {}  # username → processus en cours
+CANCELLED: set[str] = set()  # usernames dont le téléchargement a été annulé
 COOKIES_PATH = "C:/Users/ASUS/Desktop/twitterX_media_down/cookies.txt"
 DOWNLOAD_TIMEOUT = 300  # secondes
 
@@ -45,6 +46,13 @@ def set_progress(username: str, status: str, message: str, count: int | None = N
         }
 
 
+def media_files(user_dir: Path) -> list[Path]:
+    """Fichiers complets du dossier (les .part sont des téléchargements interrompus)."""
+    if not user_dir.exists():
+        return []
+    return [f for f in user_dir.rglob("*") if f.is_file() and f.suffix != ".part"]
+
+
 def cleanup_progress(username: str, delay: int = 30):
     """Supprime l'entrée PROGRESS après un délai pour éviter les fuites mémoire."""
     def _clean():
@@ -68,7 +76,7 @@ def count_files(username: str, user_dir: Path):
 
         now = time.time()
         if user_dir.exists():
-            count = sum(1 for f in user_dir.rglob("*") if f.is_file())
+            count = len(media_files(user_dir))
             dt    = now - prev_time
             speed = round((count - prev_count) / dt, 1) if dt > 0 else 0
 
@@ -126,6 +134,7 @@ def progress(username: str):
 
 @app.route("/cancel/<username>", methods=["POST"])
 def cancel_download(username: str):
+    CANCELLED.add(username)
     proc = ACTIVE_PROCESSES.get(username)
     if proc and proc.poll() is None:  # processus encore actif
         proc.terminate()
@@ -178,7 +187,10 @@ def download_media():
         except OSError as e:
             logger.warning(f"Impossible de supprimer l'ancien ZIP : {e}")
 
+    CANCELLED.discard(username)
     set_progress(username, "starting", "Initialisation…")
+    files_before = len(media_files(user_dir))
+    warning = None  # "partial" | "rate-limit" | "timeout"
 
     cmd = [
         sys.executable, "-m", "gallery_dl",
@@ -214,22 +226,30 @@ def download_media():
             _, stderr_output = proc.communicate(timeout=DOWNLOAD_TIMEOUT)
         except subprocess.TimeoutExpired:
             proc.kill()
-            proc.wait()
-            ACTIVE_PROCESSES.pop(username, None)
-            set_progress(username, "error", f"Timeout après {DOWNLOAD_TIMEOUT}s")
-            cleanup_progress(username)
-            return jsonify({"error": "Timeout dépassé"}), 504
+            _, stderr_output = proc.communicate()
+            warning = "timeout"
 
         ACTIVE_PROCESSES.pop(username, None)
 
-        # Annulation détectée (returncode < 0 = killed/terminated)
-        if proc.returncode < 0:
+        # Sous Windows, terminate() renvoie 1 : le code retour ne suffit pas
+        if username in CANCELLED:
+            CANCELLED.discard(username)
+            set_progress(username, "error", "Téléchargement annulé")
+            cleanup_progress(username)
             return jsonify({"error": "Annulé"}), 499
 
-        result_returncode = proc.returncode
         stderr = stderr_output or ""
+        files = media_files(user_dir)
 
-        if result_returncode != 0:
+        if warning == "timeout":
+            if not files:
+                msg = f"Timeout après {DOWNLOAD_TIMEOUT}s"
+                set_progress(username, "error", msg)
+                cleanup_progress(username)
+                return jsonify({"error": msg}), 504
+
+        elif proc.returncode != 0:
+            fatal = True
 
             if "NameResolutionError" in stderr or "getaddrinfo failed" in stderr:
                 msg = "Impossible de joindre x.com — vérifiez votre connexion ou configurez un proxy"
@@ -241,13 +261,19 @@ def download_media():
                 msg = "Limite de requêtes atteinte — réessayez plus tard"
             else:
                 msg = "Échec du téléchargement"
+                fatal = False  # souvent quelques médias supprimés ou inaccessibles
                 logger.error(f"gallery-dl stderr : {stderr}")
 
-            set_progress(username, "error", msg)
-            cleanup_progress(username)
-            return jsonify({"error": msg}), 500
+            # On garde ce qui a été récupéré, sauf si une erreur bloquante
+            # n'a laissé que les fichiers d'un téléchargement précédent
+            if not files or (fatal and len(files) <= files_before):
+                set_progress(username, "error", msg)
+                cleanup_progress(username)
+                return jsonify({"error": msg}), 500
 
-        if not user_dir.exists() or not any(user_dir.rglob("*")):
+            warning = "rate-limit" if "RateLimitError" in stderr else "partial"
+
+        if not files:
             set_progress(username, "error", "Aucun média trouvé")
             cleanup_progress(username)
             return jsonify({"error": "Aucun média trouvé pour cet utilisateur"}), 404
@@ -255,19 +281,21 @@ def download_media():
         set_progress(username, "zipping", "Création du ZIP…")
 
         with zipfile.ZipFile(zip_path, "w", zipfile.ZIP_DEFLATED) as zipf:
-            for file in user_dir.rglob("*"):
-                if file.is_file():
-                    zipf.write(file, file.relative_to(user_dir))
+            for file in files:
+                zipf.write(file, file.relative_to(user_dir))
 
         set_progress(username, "done", "Téléchargement terminé")
         cleanup_progress(username)
 
-        return send_file(
+        response = send_file(
             zip_path,
             as_attachment=True,
             download_name=f"{username}-{media_type}-media.zip",
             mimetype="application/zip"
         )
+        if warning:
+            response.headers["X-Download-Warning"] = warning
+        return response
 
     except zipfile.BadZipFile as e:
         logger.error(f"Erreur ZIP : {e}")

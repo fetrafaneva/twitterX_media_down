@@ -27,6 +27,14 @@ const MEDIA_OPTIONS: { value: MediaType; label: string; icon: string }[] = [
   { value: "gifs", label: "GIFs", icon: "🎞" },
 ];
 
+const WARNINGS: Record<string, string> = {
+  partial: "Certains médias n'ont pas pu être récupérés. Le ZIP contient les autres.",
+  "rate-limit":
+    "Limite de requêtes atteinte : le ZIP est incomplet. Réessayez plus tard pour la suite.",
+  timeout:
+    "Temps maximum atteint : le ZIP est incomplet. Relancez pour récupérer la suite.",
+};
+
 function formatDuration(seconds: number) {
   if (seconds < 60) return `${seconds}s`;
   return `${Math.floor(seconds / 60)}m ${seconds % 60}s`;
@@ -54,6 +62,7 @@ export default function Home() {
   const [speed, setSpeed] = useState(0);
   const [elapsed, setElapsed] = useState(0);
   const [error, setError] = useState("");
+  const [warning, setWarning] = useState("");
   const [mediaType, setMediaType] = useState<MediaType>("all");
   const [theme, setTheme] = useState<Theme>("light");
   const [notifAsked, setNotifAsked] = useState(false);
@@ -159,6 +168,7 @@ export default function Home() {
 
   const handleDownload = async () => {
     setError("");
+    setWarning("");
     setMessage("");
     setProgress(5);
     setFileCount(0);
@@ -196,6 +206,8 @@ export default function Home() {
       a.download = `${username.replace("@", "")}-${mediaType}-media.zip`;
       a.click();
       window.URL.revokeObjectURL(url);
+
+      setWarning(WARNINGS[res.headers.get("X-Download-Warning") ?? ""] ?? "");
     } catch (err: unknown) {
       if (err instanceof Error && err.name === "AbortError") return; // annulé volontairement
       const msg = err instanceof Error ? err.message : "Erreur réseau inconnue";
@@ -486,6 +498,19 @@ export default function Home() {
                 </p>
               </div>
             </div>
+          )}
+
+          {/* ── Warning ───────────────────────────────────────────── */}
+          {warning && !loading && (
+            <p
+              className={`mt-4 rounded-2xl px-4 py-3 text-xs leading-relaxed ${
+                dark
+                  ? "bg-amber-950/50 border border-amber-900/40 text-amber-400"
+                  : "bg-amber-50 border border-amber-100 text-amber-700"
+              }`}
+            >
+              {warning}
+            </p>
           )}
 
           {/* ── Error ─────────────────────────────────────────────── */}
