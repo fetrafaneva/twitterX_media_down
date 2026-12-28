@@ -26,8 +26,9 @@ DOWNLOAD_TIMEOUT = 300  # secondes
 # Filtre gallery-dl selon le type de média
 MEDIA_FILTERS: dict[str, str | None] = {
     "images": 'extension in ("jpg", "jpeg", "png", "webp")',
-    "videos": 'extension in ("mp4", "mov", "avi", "mkv")',
-    "gifs":   'extension in ("gif",)',
+    # X convertit les GIFs en .mp4 : seul le champ "type" permet de les distinguer
+    "videos": 'extension in ("mp4", "mov", "avi", "mkv") and type != "animated_gif"',
+    "gifs":   'type == "animated_gif"',
     "all":    None,
 }
 
